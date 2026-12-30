@@ -158,7 +158,9 @@ pub(super) fn write_header(
             emit_path_fields(sink, &root.named.path);
             emit_u64_field(sink, "report_position", root.report_position as u64);
             sink.event(Event::Key("status"));
-            emit_tree_status(sink, &status, |sink, _| emit_str_field(sink, "root", &root.key));
+            emit_tree_status(sink, &status, false, |sink, _| {
+                emit_str_field(sink, "root", &root.key);
+            });
             sink.event(Event::Key("provenance"));
             emit_report_provenance(sink, &provenance);
             sink.event(Event::Key("ignore_rules"));

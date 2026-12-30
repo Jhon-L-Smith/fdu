@@ -709,6 +709,21 @@ class OperationError:
 
 
 @dataclass(frozen=True, slots=True)
+class VanishedEntry:
+    """One listed entry that had already vanished when the walk read it.
+
+    The tree changed while the scan ran: the entry was listed and then found gone, or no
+    longer a directory, when the walk read it. Vanished entries are not failures, do not
+    make :attr:`Status.complete` false, and are absent from :attr:`Status.errors`.
+    """
+
+    path: Path
+    #: Position of the entry's root in :attr:`Report.roots` over several roots, which
+    #: ``path`` is relative to; ``None`` over one root.
+    root: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Status:
     """Completeness and bounded operational failure detail."""
 
@@ -721,6 +736,11 @@ class Status:
     #: leaves ``complete`` true and every size exact; only the ignored and unignored split
     #: below it is not.
     ignore_rules: ControlObservation | None = None
+    #: Entries that vanished during the scan after a listing returned them; they do not
+    #: make ``complete`` false.
+    vanished: int = 0
+    #: Up to three example paths of vanished entries, ordered by root and then by path.
+    vanished_examples: tuple[VanishedEntry, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1966,7 +1986,15 @@ def status_from_dict(value: dict[str, Any]) -> Status:
         errors=tuple(_operation_error(item) for item in value.get("errors", [])),
         errors_omitted=int(value.get("errors_omitted", 0)),
         ignore_rules=_ignore_rules(value.get("ignore_rules")),
+        vanished=int(value.get("vanished", 0)),
+        vanished_examples=tuple(
+            _vanished_entry(item) for item in value.get("vanished_examples", [])
+        ),
     )
+
+
+def _vanished_entry(value: Mapping[str, Any]) -> VanishedEntry:
+    return VanishedEntry(path=_wire_path(value), root=_root_position(value))
 
 
 def _tier_state(value: dict[str, Any]) -> TierState:

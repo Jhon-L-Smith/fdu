@@ -502,12 +502,22 @@ pub struct ScanReport {
     pub allocated_walked: u64,
     /// Paths that could not be read, with the reason.
     pub errors: Vec<Error>,
+    /// Entries that vanished between their listing and the walk's later read of them,
+    /// sorted and deduplicated, as absolute paths under the walked root.
+    ///
+    /// A vanished entry was listed and then found gone (`ENOENT`) or no longer a
+    /// directory (`ENOTDIR`) when the walk read it, which is the tree changing while the
+    /// scan runs rather than a path it could not read. Vanished entries are not in
+    /// [`Self::errors`] and do not make [`Self::is_complete`] false. Empty until the
+    /// walk is finalized.
+    pub vanished: Vec<PathBuf>,
     /// Where the walk's time went, summed across workers.
     pub attribution: WalkAttribution,
 }
 
 impl ScanReport {
-    /// True when every directory in scope was read successfully.
+    /// True when every directory in scope was read, apart from entries that vanished
+    /// after being listed ([`Self::vanished`]).
     pub fn is_complete(&self) -> bool {
         self.errors.is_empty()
     }
@@ -520,6 +530,7 @@ impl ScanReport {
         self.bytes_walked = self.bytes_walked.saturating_add(other.bytes_walked);
         self.allocated_walked = self.allocated_walked.saturating_add(other.allocated_walked);
         self.errors.extend(other.errors);
+        self.vanished.extend(other.vanished);
         self.attribution.absorb(other.attribution);
     }
 
@@ -619,6 +630,31 @@ pub(crate) fn normalize_walk_errors(root: &Path, errors: &mut Vec<Error>) {
         }
         _ => false,
     });
+}
+
+/// Finish a walk report: normalize its failures, then separate vanished entries.
+///
+/// After [`normalize_walk_errors`], each error that is an entry the tree lost between a
+/// listing and the walk's read of it ([`Error::is_vanished_under`]) moves from
+/// `report.errors` to `report.vanished` as its absolute path. What remains in
+/// `report.errors` is a genuine failure: a refusal, an I/O error, or a failure at the root
+/// itself. Running this again on a finalized report changes nothing.
+pub(crate) fn finalize_scan_report(root: &Path, report: &mut ScanReport) {
+    normalize_walk_errors(root, &mut report.errors);
+    let mut vanished = std::mem::take(&mut report.vanished);
+    report.errors.retain(|error| {
+        if error.is_vanished_under(root) {
+            if let Error::Io { path, .. } = error {
+                vanished.push(path.clone());
+            }
+            false
+        } else {
+            true
+        }
+    });
+    vanished.sort();
+    vanished.dedup();
+    report.vanished = vanished;
 }
 
 fn walk_issue_kind_rank(error: &std::io::Error) -> u8 {
@@ -1878,7 +1914,7 @@ pub fn scan(
         WorkerPolicyExperiment::ShippedOneShot,
         SinkMode::Retained,
     )?;
-    normalize_walk_errors(root, &mut report.errors);
+    finalize_scan_report(root, &mut report);
     Ok(report)
 }
 
@@ -1944,7 +1980,7 @@ fn summary_fold_walk(
         WorkerPolicyExperiment::ShippedOneShot,
         mode,
     )?;
-    normalize_walk_errors(root, &mut report.errors);
+    finalize_scan_report(root, &mut report);
     Ok((report, diagnostics))
 }
 
@@ -1972,7 +2008,7 @@ pub fn scan_with_policy_diagnostics(
     let mut public_sink = |batch: ScannerBatch| sink(batch.into_observation());
     let (mut report, diagnostics) =
         scan_internal(root, config, &mut public_sink, true, policy, SinkMode::Retained)?;
-    normalize_walk_errors(root, &mut report.errors);
+    finalize_scan_report(root, &mut report);
     Ok((report, diagnostics.expect("diagnostic scan creates a recorder")))
 }
 
@@ -5728,7 +5764,8 @@ fn consolidate_detached_index(
             counts.detached_finish_us = counts.detached_finish_us.saturating_add(elapsed);
         });
     }
-    index.record_walk_errors(&mut output.errors);
+    finalize_scan_report(index.root_path(), &mut output);
+    index.record_walk_errors(&mut output.errors, &output.vanished);
     index.set_initial_detached_scan_freshness(&output.errors);
     (index, output)
 }
@@ -5811,7 +5848,8 @@ fn scan_into_index_with_scanner(
     if let Some(error) = apply_error {
         return Err(error);
     }
-    index.record_walk_errors(&mut report.errors);
+    finalize_scan_report(root, &mut report);
+    index.record_walk_errors(&mut report.errors, &report.vanished);
     index.set_initial_scan_freshness(&report.errors);
     Ok((index, report, diagnostics))
 }
@@ -13262,6 +13300,129 @@ mod tests {
         }
     }
 
+    /// An entry that vanishes between its listing and the walk's read of it is not a
+    /// failure: the walk stays complete, the status counts it apart from errors, and both
+    /// the index and summary report carry it (jlevy/fdu#250).
+    #[test]
+    fn vanished_entries_are_counted_apart_from_scan_failures() {
+        use crate::query::{Basis, Query, Request, TreeStatus, ViewSpec};
+        for workers in [1, 4] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            write_file(&dir.path().join("keep.txt"), b"keep");
+            write_file(&dir.path().join("gone.txt"), b"gone");
+            let root = dir.path().canonicalize().expect("canonical root");
+            let gone = root.join("gone.txt");
+            let config = ScanConfig { threads: Some(workers), ..ScanConfig::default() };
+            let hook = install_child_metadata_hook(&root, {
+                let gone = gone.clone();
+                move |path| {
+                    (path == gone).then(|| std::io::Error::from(std::io::ErrorKind::NotADirectory))
+                }
+            });
+            let (index, report) = scan_into_index(dir.path(), &config).expect("scan");
+            drop(hook);
+
+            assert!(report.is_complete(), "workers {workers}: {:?}", report.errors);
+            assert!(report.errors.is_empty(), "workers {workers}: {:?}", report.errors);
+            assert_eq!(
+                report.vanished.as_slice(),
+                std::slice::from_ref(&gone),
+                "workers {workers}"
+            );
+            assert!(index.lookup(Path::new("gone.txt")).is_none());
+            assert_eq!(index.freshness(), crate::Freshness::Fresh, "workers {workers}");
+
+            let request = Request::new(
+                Basis::held_by(&index),
+                Query { views: vec![ViewSpec::Summary], ..Query::default() },
+                std::time::UNIX_EPOCH,
+            );
+            let status = TreeStatus::of(&index, &request);
+            assert!(status.complete);
+            assert_eq!(status.coverage, crate::Coverage::Complete);
+            assert_eq!(status.errors.len(), 0);
+            assert_eq!(status.vanished, 1);
+            assert_eq!(status.vanished_examples.len(), 1);
+            assert_eq!(status.vanished_examples[0].root, 0);
+            assert_eq!(status.vanished_examples[0].path, Path::new("gone.txt"));
+
+            let report = crate::query::report(&index, &request, std::time::UNIX_EPOCH, None)
+                .expect("report");
+            assert!(
+                report.notes.iter().any(|note| {
+                    note == "note: 1 entry vanished during the scan after being listed: gone.txt"
+                }),
+                "{:?}",
+                report.notes
+            );
+            let json =
+                crate::report_format::render(&report, crate::report_format::Format::Json, false)
+                    .expect("json");
+            assert!(json.contains("\"schema\": \"fdu.report/15\""), "{json}");
+            assert!(json.contains("\"complete\": true"), "{json}");
+            assert!(json.contains("\"vanished\": 1"), "{json}");
+            assert!(json.contains("\"vanished_examples\""), "{json}");
+        }
+    }
+
+    /// Only vanished entries leave the error list: a `NotFound` at the root itself, a
+    /// failure outside the root, and any other cause stay failures, and repeating the
+    /// finalization changes nothing.
+    #[test]
+    fn finalize_moves_only_listed_entries_that_vanished() {
+        let root = Path::new("/root");
+        let mut report = ScanReport {
+            errors: vec![
+                Error::io(
+                    root.join("dir/gone"),
+                    std::io::Error::from(std::io::ErrorKind::NotFound),
+                ),
+                Error::io(
+                    root.join("file"),
+                    std::io::Error::from(std::io::ErrorKind::NotADirectory),
+                ),
+                Error::io(
+                    root.join("dir/gone"),
+                    std::io::Error::from(std::io::ErrorKind::NotFound),
+                ),
+                Error::io(root, std::io::Error::from(std::io::ErrorKind::NotFound)),
+                Error::io(
+                    root.join("denied"),
+                    std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+                ),
+                Error::io(
+                    Path::new("/outside/gone"),
+                    std::io::Error::from(std::io::ErrorKind::NotFound),
+                ),
+            ],
+            ..ScanReport::default()
+        };
+        finalize_scan_report(root, &mut report);
+
+        assert!(!report.is_complete());
+        assert_eq!(report.errors.len(), 3);
+        assert!(report.errors.iter().any(|error| matches!(
+            error,
+            Error::Io { path, source }
+                if path == root && source.kind() == std::io::ErrorKind::NotFound
+        )));
+        assert!(report.errors.iter().any(|error| matches!(
+            error,
+            Error::Io { path, source }
+                if path == &root.join("denied")
+                    && source.kind() == std::io::ErrorKind::PermissionDenied
+        )));
+        assert!(report.errors.iter().any(|error| matches!(
+            error,
+            Error::Io { path, .. } if path == Path::new("/outside/gone")
+        )));
+        assert_eq!(report.vanished, [root.join("dir/gone"), root.join("file")]);
+
+        finalize_scan_report(root, &mut report);
+        assert_eq!(report.errors.len(), 3);
+        assert_eq!(report.vanished.len(), 2);
+    }
+
     /// A vanished control file takes its rules with it on both reconcile paths, even when the
     /// rest of its listing fails: the stat's `NotFound` is the evidence. A retained file's
     /// rules go with its entry's removal; a hidden-pruned one has no entry to remove, so
@@ -13827,11 +13988,9 @@ mod tests {
         assert_eq!(errors.len(), 66, "the repeated cause is removed once");
 
         let mut index = crate::Index::new(root);
-        index.record_walk_errors(&mut errors);
-        let status = crate::query::TreeStatus::of_walk(
-            root,
-            &mut ScanReport { errors, ..ScanReport::default() },
-        );
+        let mut report = ScanReport { errors, ..ScanReport::default() };
+        index.record_walk_errors(&mut report.errors, &report.vanished);
+        let status = crate::query::TreeStatus::of_walk(root, &mut report);
 
         assert_eq!(
             status.errors.iter().map(|detail| detail.issue.clone()).collect::<Vec<_>>(),

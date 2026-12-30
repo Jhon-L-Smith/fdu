@@ -18,6 +18,59 @@ pub struct TreeStatus {
     pub errors: Vec<StatusIssue>,
     /// Further failure details omitted by the shared retention bound.
     pub errors_omitted: u64,
+    /// Entries that vanished between a listing and the walk's read of them.
+    ///
+    /// A vanished entry was listed and then found gone, or no longer a directory, when
+    /// the walk read it: the tree changed while the scan ran, and nothing was refused or
+    /// left behind unread. Vanished entries are not failures, are not in `errors`, and do
+    /// not make `complete` false. They are observable only for the cold scan that built
+    /// the image; a snapshot records none.
+    pub vanished: u64,
+    /// Up to [`crate::MAX_VANISHED_EXAMPLES`] vanished entry paths, ordered by root and
+    /// then by path.
+    pub vanished_examples: Vec<VanishedExample>,
+}
+
+/// One entry that vanished between its listing and the walk's later read of it.
+///
+/// The path stays relative to its root, as every report path does; `roots[root].path`
+/// joined with it names the entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VanishedExample {
+    /// Position of the entry's root among the report's roots; 0 for a report over one
+    /// root.
+    pub root: usize,
+    /// Path of the vanished entry, relative to its root.
+    pub path: PathBuf,
+}
+
+/// What the scan that built an index recorded of entries that vanished during its walk.
+///
+/// Paths are relative to the index root and bounded by [`crate::MAX_VANISHED_EXAMPLES`].
+/// A snapshot does not carry them, so an image loaded from one records none.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct VanishedEntries {
+    /// How many listed entries vanished during the walk.
+    pub(crate) count: u64,
+    /// Up to [`crate::MAX_VANISHED_EXAMPLES`] root-relative example paths, sorted.
+    pub(crate) examples: Vec<PathBuf>,
+}
+
+impl VanishedEntries {
+    /// Record the vanished paths a walk met under `root`, as absolute paths.
+    ///
+    /// The walk already sorted and deduplicated `paths`; each is made relative to the
+    /// root the way every report path is, keeping an absolute path that cannot be.
+    pub(crate) fn under_root(root: &std::path::Path, paths: &[PathBuf]) -> Self {
+        let examples = paths
+            .iter()
+            .take(crate::MAX_VANISHED_EXAMPLES)
+            .map(|path| {
+                path.strip_prefix(root).map_or_else(|_| path.clone(), std::path::Path::to_path_buf)
+            })
+            .collect();
+        Self { count: u64::try_from(paths.len()).unwrap_or(u64::MAX), examples }
+    }
 }
 
 /// One operational failure in a report's status, with the root it was met under.
@@ -47,7 +100,8 @@ impl TreeStatus {
     /// Complete when every root is; the coverage is the first incomplete root's. Errors
     /// keep root order and, within a root, the path order each part already has, bounded by
     /// the shared retention limit; every detail that bound drops is counted beside those
-    /// each part already dropped.
+    /// each part already dropped. Vanished entries add across roots, with example paths
+    /// kept in root order up to the shared bound.
     pub(crate) fn merge(parts: Vec<Self>) -> Self {
         let complete = parts.iter().all(|part| part.complete);
         let coverage = parts
@@ -57,6 +111,8 @@ impl TreeStatus {
             .map_or(Coverage::Complete, |part| part.coverage);
         let mut errors = Vec::new();
         let mut errors_omitted = 0_u64;
+        let mut vanished = 0_u64;
+        let mut vanished_examples = Vec::new();
         for (root, part) in parts.into_iter().enumerate() {
             errors_omitted = errors_omitted.saturating_add(part.errors_omitted);
             for detail in part.errors {
@@ -66,8 +122,16 @@ impl TreeStatus {
                     errors_omitted = errors_omitted.saturating_add(1);
                 }
             }
+            vanished = vanished.saturating_add(part.vanished);
+            let room = crate::MAX_VANISHED_EXAMPLES.saturating_sub(vanished_examples.len());
+            vanished_examples.extend(
+                part.vanished_examples
+                    .into_iter()
+                    .take(room)
+                    .map(|example| VanishedExample { root, path: example.path }),
+            );
         }
-        Self { complete, coverage, errors, errors_omitted }
+        Self { complete, coverage, errors, errors_omitted, vanished, vanished_examples }
     }
 
     /// Derive status from the same immutable index snapshot used to build report rows.
@@ -151,6 +215,7 @@ impl TreeStatus {
             && !content_tier_partial
             && !content_pending
             && !unknown_population;
+        let vanished = index.vanished();
         Self {
             complete,
             coverage: if content_failures == 0
@@ -167,6 +232,12 @@ impl TreeStatus {
                 .issues
                 .omitted
                 .saturating_add(detail_count.saturating_sub(retained)),
+            vanished: vanished.count,
+            vanished_examples: vanished
+                .examples
+                .iter()
+                .map(|path| VanishedExample { root: 0, path: path.clone() })
+                .collect(),
         }
     }
 
@@ -174,8 +245,10 @@ impl TreeStatus {
     ///
     /// Workers can meet one unreadable path more than once; the index retains each cause
     /// once, so this path must too or the two routes disagree about `errors_omitted`.
+    /// Finalizing the report also separates entries that vanished mid-walk, exactly as
+    /// the index route does.
     pub(crate) fn of_walk(root: &std::path::Path, scan: &mut crate::ScanReport) -> Self {
-        crate::scan::normalize_walk_errors(root, &mut scan.errors);
+        crate::scan::finalize_scan_report(root, scan);
         let complete = scan.is_complete();
         let mut details = Vec::with_capacity(crate::MAX_RETAINED_ISSUES);
         let mut count = 0_u64;
@@ -196,6 +269,18 @@ impl TreeStatus {
             },
             errors,
             errors_omitted: count.saturating_sub(retained),
+            vanished: u64::try_from(scan.vanished.len()).unwrap_or(u64::MAX),
+            vanished_examples: scan
+                .vanished
+                .iter()
+                .take(crate::MAX_VANISHED_EXAMPLES)
+                .map(|path| VanishedExample {
+                    root: 0,
+                    path: path
+                        .strip_prefix(root)
+                        .map_or_else(|_| path.clone(), std::path::Path::to_path_buf),
+                })
+                .collect(),
         }
     }
 }
@@ -468,6 +553,35 @@ mod tests {
         assert_eq!(status.errors.len(), 40);
         assert_eq!(status.errors_omitted, 0);
         assert_eq!(status.errors[0].issue.path.as_deref(), Some(std::path::Path::new("denied-00")));
+    }
+
+    /// The summary walk route separates vanished entries exactly as the index route does,
+    /// so a vanished entry counts apart from failures instead of making the report partial.
+    #[test]
+    fn walk_status_separates_vanished_entries_from_failures() {
+        let root = std::path::Path::new("/root");
+        let failed = |path: std::path::PathBuf, kind: std::io::ErrorKind| crate::Error::Io {
+            path,
+            source: std::io::Error::from(kind),
+        };
+        let mut scan = crate::ScanReport::default();
+        scan.errors.push(failed(root.join("gone"), std::io::ErrorKind::NotFound));
+        scan.errors.push(failed(root.join("gone"), std::io::ErrorKind::NotFound));
+        scan.errors.push(failed(root.join("denied"), std::io::ErrorKind::PermissionDenied));
+
+        let status = TreeStatus::of_walk(root, &mut scan);
+
+        assert!(!status.complete);
+        assert_eq!(status.coverage, crate::Coverage::Partial(crate::CoverageReason::Inaccessible));
+        assert_eq!(status.errors.len(), 1);
+        assert_eq!(status.errors[0].issue.path.as_deref(), Some(std::path::Path::new("denied")));
+        assert_eq!(status.vanished, 1);
+        assert_eq!(
+            status.vanished_examples,
+            [crate::query::VanishedExample { root: 0, path: std::path::PathBuf::from("gone") }]
+        );
+        assert_eq!(scan.vanished, [root.join("gone")]);
+        assert_eq!(scan.errors.len(), 1);
     }
 
     #[test]

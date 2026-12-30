@@ -7,6 +7,24 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Entries that vanish during a scan no longer mark the report incomplete (#250).** A
+  listed entry that was removed, or replaced by a non-directory, before the walk read it
+  (`ENOENT` or `ENOTDIR`) is the tree changing mid-scan rather than an unreadable path.
+  A scan with only such entries is complete, they are counted apart from `errors`, and a
+  genuine failure beside them still makes the report partial.
+
+### Changed
+
+- **Machine reports are `fdu.report/15`.** `status` gains `vanished` (how many listed
+  entries vanished mid-scan) and `vanished_examples` (up to three root-relative paths),
+  present only when the count is above zero; text output adds one `note:` line naming
+  them. `ScanReport` gains the matching `vanished` paths, `TreeStatus` gains `vanished`
+  and `vanished_examples`, and the Python `Status` model gains `vanished` and
+  `vanished_examples` (`VanishedEntry`). Reports whose scans met no vanished entry keep
+  their previous shape and values.
+
 ## [0.8.1] - 2026-12-24
 
 fdu 0.8.1 is a patch release delivering broad performance and memory improvements across

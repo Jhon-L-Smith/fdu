@@ -616,6 +616,12 @@ pub enum Coverage {
 
 /// Maximum issue details retained by one index image.
 pub const MAX_RETAINED_ISSUES: usize = 64;
+/// Maximum example paths retained for entries that vanished during a scan.
+///
+/// Vanished entries are counted without bound in [`crate::query::TreeStatus::vanished`];
+/// this bounds only the paths its `vanished_examples` carries, as
+/// [`MAX_RETAINED_ISSUES`] bounds error details.
+pub const MAX_VANISHED_EXAMPLES: usize = 3;
 /// Maximum UTF-8 bytes retained in one rendered issue message.
 pub const MAX_ISSUE_MESSAGE_BYTES: usize = 512;
 /// Maximum native encoded bytes retained for one issue path.
@@ -2456,6 +2462,27 @@ pub enum Error {
 impl Error {
     pub(crate) fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
         Self::Io { path: path.into(), source }
+    }
+
+    /// Whether this error is a listed entry that had already vanished when a walk read it.
+    ///
+    /// `ENOENT` or `ENOTDIR` below `root` is what a directory that listed an entry a
+    /// moment earlier returns once that entry was removed, or replaced by a
+    /// non-directory. Nothing refused the walk or left anything behind unread: the tree
+    /// changed while the scan ran (jlevy/fdu#250). A failure at the root itself or
+    /// outside it, and every other I/O cause, remains an error.
+    pub(crate) fn is_vanished_under(&self, root: &std::path::Path) -> bool {
+        match self {
+            Self::Io { path, source } => {
+                path != root
+                    && path.starts_with(root)
+                    && matches!(
+                        source.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    )
+            }
+            _ => false,
+        }
     }
 
     /// Whether this error refuses a request outside one of the engine's public per-request

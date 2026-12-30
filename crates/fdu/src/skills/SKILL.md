@@ -733,7 +733,7 @@ fdu . --extract=metadata-graph --format=json                 # paths and metadat
 
 Check the process exit status and these fields:
 
-- `schema` before parsing anything else: reports carry `fdu.report/14`, watch change
+- `schema` before parsing anything else: reports carry `fdu.report/15`, watch change
   records carry `fdu.stream/3`, `--cache-status` carries `fdu.cache/4`, and `--extract`
   graphs carry `fdu.graph/1`. A Files watch first emits an ordinary report, then change
   records; aggregate views repaint reports.
@@ -744,7 +744,9 @@ Check the process exit status and these fields:
   before implementing a stream consumer.
 - Integer fields that exceed 2^53 (fingerprints, option hashes, nanosecond timestamps)
   lose precision in IEEE 754 binary64 parsers such as JavaScript `JSON.parse`
-- `status.complete`, `status.errors`, and `status.errors_omitted` before trusting totals
+- `status.complete`, `status.errors`, and `status.errors_omitted` before trusting
+  totals, and `status.vanished` with `status.vanished_examples` to see entries removed
+  after being listed, which do not make a report incomplete
 - `provenance.freshness` and `provenance.source` before presenting data as current
 - `truncated` on a tree node before treating it as exhaustive
 - Each requested unit in a metric row’s `coverage` before presenting its metrics as

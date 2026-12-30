@@ -462,13 +462,15 @@ IGNORE RULES
   sizes stay exact, gitignored shares under that directory do not.
 
 OUTPUT AND AUTOMATION
-  Every machine report uses fdu.report/14; watch changes use fdu.stream/3;
+  Every machine report uses fdu.report/15; watch changes use fdu.stream/3;
   graph exports use fdu.graph/1.
   A Files watch emits an initial ordinary report, then change records;
   aggregate views repaint reports. An invalidate change requires rebuilding
   or resynchronizing the inventory, not continuing from incomplete state.
-  Before automating, check status.complete, errors and errors_omitted,
-  provenance.freshness/source, tree truncation, and metric coverage.
+  Before automating, check status.complete, errors and errors_omitted, and
+  status.vanished with vanished_examples (entries removed after being listed,
+  which do not make a report incomplete), provenance.freshness/source, tree
+  truncation, and metric coverage.
   selected and scanned give what a selection admitted beside the whole scan; a
   filtered text report ends with `note: selected N of M files, SIZE of SIZE`, or,
   when a time bound admitted everything, `note: selected all M files, SIZE`.
@@ -2637,6 +2639,8 @@ mod tests {
             coverage: fdu_core::Coverage::Partial(fdu_core::CoverageReason::Failed),
             errors,
             errors_omitted,
+            vanished: 0,
+            vanished_examples: Vec::new(),
         };
         let complete = status_warnings(
             &status(
@@ -3811,7 +3815,7 @@ mod tests {
             .expect("run content report");
         assert_eq!(outcome, RunOutcome::Complete);
         let output = String::from_utf8(output).expect("UTF-8 JSON");
-        assert!(output.contains("\"schema\": \"fdu.report/14\""), "{output}");
+        assert!(output.contains("\"schema\": \"fdu.report/15\""), "{output}");
         assert!(output.contains("\"physical_lines\": 3"), "{output}");
         assert!(output.contains("\"raw_words\": 3"), "{output}");
         assert!(output.contains("\"words_per_page\": 250"), "{output}");
@@ -3934,7 +3938,7 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&json_diagnostic), "");
         let json = String::from_utf8(json_out).expect("UTF-8 JSON");
         assert!(json.trim().starts_with('{') && json.trim().ends_with('}'));
-        assert!(json.contains("\"schema\": \"fdu.report/14\""));
+        assert!(json.contains("\"schema\": \"fdu.report/15\""));
         assert!(json.contains("\"view\": \"summary\""));
     }
 

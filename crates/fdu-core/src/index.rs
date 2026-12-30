@@ -1710,6 +1710,12 @@ pub struct Index {
     state: IndexState,
     /// Bounded diagnostic details summarized by `state.issues`.
     issues: Vec<Issue>,
+    /// Entries that vanished during the walk that recorded its errors here, bounded and
+    /// relative to the root, for the status every report over this image carries.
+    ///
+    /// Not part of a snapshot: a loaded image records none, and a later pass that records
+    /// its own walk errors replaces them.
+    vanished: crate::query::VanishedEntries,
     /// The freshness epoch at which each retained issue was last observed, in step with
     /// `issues`. A reconciliation only disproves an issue observed before it began.
     issue_epochs: Vec<u64>,
@@ -2915,6 +2921,7 @@ impl Index {
             unobserved: BTreeSet::new(),
             state: IndexState::default(),
             issues: Vec::new(),
+            vanished: crate::query::VanishedEntries::default(),
             issue_epochs: Vec::new(),
             omitted_issue_epochs: BTreeMap::new(),
             serving,
@@ -4279,7 +4286,11 @@ impl Index {
         }
     }
 
-    pub(crate) fn record_walk_errors(&mut self, errors: &mut Vec<crate::Error>) {
+    pub(crate) fn record_walk_errors(
+        &mut self,
+        errors: &mut Vec<crate::Error>,
+        vanished: &[PathBuf],
+    ) {
         self.issues.clear();
         self.issue_epochs.clear();
         self.omitted_issue_epochs.clear();
@@ -4293,6 +4304,12 @@ impl Index {
             }
             self.retain_issue(Issue::from_error_under(&root, error));
         }
+        self.vanished = crate::query::VanishedEntries::under_root(&root, vanished);
+    }
+
+    /// Entries that vanished during the walk recorded by [`Self::record_walk_errors`].
+    pub(crate) fn vanished(&self) -> &crate::query::VanishedEntries {
+        &self.vanished
     }
 
     pub(crate) fn begin_reconcile(&mut self, path: &Path) -> crate::Result<(u64, Option<Commit>)> {
@@ -12710,10 +12727,10 @@ mod tests {
 
         let mut reverse = Index::new("/root");
         let mut reverse_errors = make(reverse_order);
-        reverse.record_walk_errors(&mut reverse_errors);
+        reverse.record_walk_errors(&mut reverse_errors, &[]);
         let mut shuffled = Index::new("/root");
         let mut shuffled_errors = make(shuffled_order);
-        shuffled.record_walk_errors(&mut shuffled_errors);
+        shuffled.record_walk_errors(&mut shuffled_errors, &[]);
 
         let reverse_paths: Vec<_> =
             reverse.issues().iter().map(|issue| issue.path.clone().expect("path")).collect();

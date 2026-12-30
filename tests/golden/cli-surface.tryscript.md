@@ -902,7 +902,7 @@ fdu . --extract=metadata-graph --format=json                 # paths and metadat
 
 Check the process exit status and these fields:
 
-- `schema` before parsing anything else: reports carry `fdu.report/14`, watch change
+- `schema` before parsing anything else: reports carry `fdu.report/15`, watch change
   records carry `fdu.stream/3`, `--cache-status` carries `fdu.cache/4`, and `--extract`
   graphs carry `fdu.graph/1`. A Files watch first emits an ordinary report, then change
   records; aggregate views repaint reports.
@@ -913,7 +913,9 @@ Check the process exit status and these fields:
   before implementing a stream consumer.
 - Integer fields that exceed 2^53 (fingerprints, option hashes, nanosecond timestamps)
   lose precision in IEEE 754 binary64 parsers such as JavaScript `JSON.parse`
-- `status.complete`, `status.errors`, and `status.errors_omitted` before trusting totals
+- `status.complete`, `status.errors`, and `status.errors_omitted` before trusting totals,
+  and `status.vanished` with `status.vanished_examples` to see entries removed after
+  being listed, which do not make a report incomplete
 - `provenance.freshness` and `provenance.source` before presenting data as current
 - `truncated` on a tree node before treating it as exhaustive
 - Each requested unit in a metric row’s `coverage` before presenting its metrics as
@@ -1363,13 +1365,15 @@ IGNORE RULES
   sizes stay exact, gitignored shares under that directory do not.
 
 OUTPUT AND AUTOMATION
-  Every machine report uses fdu.report/14; watch changes use fdu.stream/3;
+  Every machine report uses fdu.report/15; watch changes use fdu.stream/3;
   graph exports use fdu.graph/1.
   A Files watch emits an initial ordinary report, then change records;
   aggregate views repaint reports. An invalidate change requires rebuilding
   or resynchronizing the inventory, not continuing from incomplete state.
-  Before automating, check status.complete, errors and errors_omitted,
-  provenance.freshness/source, tree truncation, and metric coverage.
+  Before automating, check status.complete, errors and errors_omitted, and
+  status.vanished with vanished_examples (entries removed after being listed,
+  which do not make a report incomplete), provenance.freshness/source, tree
+  truncation, and metric coverage.
   selected and scanned give what a selection admitted beside the whole scan; a
   filtered text report ends with `note: selected N of M files, SIZE of SIZE`, or,
   when a time bound admitted everything, `note: selected all M files, SIZE`.

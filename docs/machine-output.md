@@ -1,6 +1,6 @@
 # Machine Output and Directory Inventories
 
-All reports use `fdu.report/14`, including metadata-only and content-analyzed reports.
+All reports use `fdu.report/15`, including metadata-only and content-analyzed reports.
 Cache status uses `fdu.cache/4`, raw watch changes use `fdu.stream/3`, and graph exports
 use `fdu.graph/1`. Check the schema before decoding.
 See the
@@ -264,11 +264,11 @@ same schema, with these differences; a report over one root has none of them.
   `label`, the path as given and normalized by its components (with `label_raw` when it
   is not Unicode), and `path`, the canonical directory (with `path_raw`). Exactly one of
   `root` and `roots` is set.
-- List rows, `status.errors` items, `ignore_rules.refusals` items, and a volume row’s
-  `also_entered` items begin with `root`, the position of their root in `roots`, and a
-  volume row has one before its `path`. Their `path` stays relative to that root, so
-  `roots[root].path` joined with `path` names the entry, and an absolute label never
-  makes a relative path absolute.
+- List rows, `status.errors` items, `status.vanished_examples` items,
+  `ignore_rules.refusals` items, and a volume row’s `also_entered` items begin with
+  `root`, the position of their root in `roots`, and a volume row has one before its
+  `path`. Their `path` stays relative to that root, so `roots[root].path` joined with
+  `path` names the entry, and an absolute label never makes a relative path absolute.
 - A tree section has `tree: null`, then `total`, then `trees`. `total` is the merged
   root row: the tree node fields from `bytes` through `time_at`, with no `name`, `path`,
   or `kind`, since no entry is the total; it is null when the row limit is zero.
@@ -397,6 +397,19 @@ A snapshot is published only from a complete scan, but an unlisted directory at 
 scan-depth boundary still has `complete: false` and unknown age.
 Content metric coverage remains separate from metadata completeness.
 
+Entries that vanish while a scan runs are not failures.
+`status.vanished` counts listed entries the walk later found gone (`ENOENT`) or no
+longer a directory (`ENOTDIR`), and `status.vanished_examples` names up to three of
+them, ordered by root and then path, each `{root, path}` over several roots as
+`status.errors` items are.
+Both fields appear only when the count is above zero.
+Vanished entries do not appear in `errors` and do not make `status.complete` false; a
+refused or failed path beside them still does.
+They belong to the cold scan that observed them, so a report answered from a snapshot
+carries none. Text output states them in one `note:` line, for example
+`note: 2 entries vanished during the scan after being listed: tmp/a, tmp/b`, and names
+how many examples it left out when the count exceeds the shown paths.
+
 Tree and flat List are different report projections over the same selection.
 Set format on `ReadSpec`/`Query` before reading.
 A detached Report can change serialization, and a flat one can alternate Paths and Long.
@@ -416,7 +429,7 @@ require one compatible list section.
 Largest/recent retain their file ranking and support Paths and Long.
 Cache-status human aliases render its table.
 A List watch repaints snapshots.
-A Files watch first writes an ordinary report (`fdu.report/14` in machine formats), then
+A Files watch first writes an ordinary report (`fdu.report/15` in machine formats), then
 streams raw changes (`fdu.stream/3`) in Text or machine formats; explicit Tree, Paths,
 and Long repaint snapshots instead.
 Aggregate views also repaint reports.

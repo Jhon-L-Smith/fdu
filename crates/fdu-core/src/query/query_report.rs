@@ -2192,6 +2192,43 @@ fn also_entered_note(labels: Option<&[NamedRoot]>, row: &crate::query::VolumeRow
     format!("note: the filesystem at {at} was also entered at {named}")
 }
 
+/// Note for entries that vanished during the scan, naming the first few paths.
+///
+/// The count is exact; only `status.vanished_examples` is bounded, and the note states how
+/// many examples it left out, as every bounded list must.
+fn vanished_note(status: &TreeStatus, labels: Option<&[NamedRoot]>) -> Option<String> {
+    if status.vanished == 0 {
+        return None;
+    }
+    let entries = if status.vanished == 1 { "entry" } else { "entries" };
+    let human = crate::report_format::human_count;
+    let mut note = format!(
+        "note: {} {entries} vanished during the scan after being listed",
+        human(status.vanished)
+    );
+    if !status.vanished_examples.is_empty() {
+        let paths: Vec<String> = status
+            .vanished_examples
+            .iter()
+            .map(|example| {
+                crate::query::labelled_path(labels, example.root, &example.path)
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        note.push_str(": ");
+        note.push_str(&paths.join(", "));
+        let shown = u64::try_from(status.vanished_examples.len()).unwrap_or(u64::MAX);
+        let more = status.vanished.saturating_sub(shown);
+        if more > 0 {
+            note.push_str(" (and ");
+            note.push_str(&human(more));
+            note.push_str(" more)");
+        }
+    }
+    Some(note)
+}
+
 /// Build a report from an index.
 ///
 /// Pure: the same index, request, provenance, and capacity observation always produce
@@ -2811,15 +2848,18 @@ fn report_of(
     }) {
         notes.push(UNVERIFIED_IGNORED_NOTE.to_owned());
     }
+    let status =
+        TreeStatus::merge(reads.iter().map(|read| TreeStatus::of(read.index, request)).collect());
+    if let Some(note) = vanished_note(&status, labels) {
+        notes.push(note);
+    }
     let report = Report {
         age_reference_ns,
         format: query.format,
         notes,
         tips,
         axes: query.axes,
-        status: TreeStatus::merge(
-            reads.iter().map(|read| TreeStatus::of(read.index, request)).collect(),
-        ),
+        status,
         provenance: ReportProvenance::merge(
             reads
                 .iter()
@@ -3042,11 +3082,15 @@ pub(crate) fn report_summary(
     let (ignore_rules, status): (Vec<_>, Vec<_>) =
         parts.into_iter().map(|part| (part.ignore_rules, part.status)).unzip();
     let ignore_rules = merge_ignore_rules(ignore_rules);
+    let status = TreeStatus::merge(status);
     let labels = roots.map(Roots::as_slice);
     let (mut notes, mut tips) = display_notes(query, request.basis.content, &ignore_rules, labels);
     tips.extend(retained_refusals_tip(query, &ignore_rules));
     if ignored_unverified {
         notes.push(UNVERIFIED_IGNORED_NOTE.to_owned());
+    }
+    if let Some(note) = vanished_note(&status, labels) {
+        notes.push(note);
     }
     Report {
         age_reference_ns: crate::query::system_time_to_nanos(request.now),
@@ -3054,7 +3098,7 @@ pub(crate) fn report_summary(
         notes,
         tips,
         axes: query.axes,
-        status: TreeStatus::merge(status),
+        status,
         provenance,
         scope,
         requested_analysis: AnalysisSet::NONE,
@@ -11775,12 +11819,16 @@ mod tests {
                 })
                 .collect(),
             errors_omitted: omitted,
+            vanished: 0,
+            vanished_examples: Vec::new(),
         };
         let complete = TreeStatus {
             complete: true,
             coverage: crate::Coverage::Complete,
             errors: Vec::new(),
             errors_omitted: 0,
+            vanished: 0,
+            vanished_examples: Vec::new(),
         };
         let merged = TreeStatus::merge(vec![complete.clone(), failed(&["a", "b"], 3)]);
         assert!(!merged.complete);
@@ -11794,7 +11842,33 @@ mod tests {
         assert_eq!(bounded.errors[39].root, 0);
         assert_eq!(bounded.errors[40].root, 1);
         assert_eq!(bounded.errors_omitted, 1 + 2 + (80 - 64));
-        assert!(TreeStatus::merge(vec![complete.clone(), complete]).complete);
+        assert!(TreeStatus::merge(vec![complete.clone(), complete.clone()]).complete);
+
+        // Vanished entries add across roots without making the report incomplete, and
+        // their example paths keep root order within the shared bound.
+        let with_vanished = |count: u64, prefix: &str, examples: usize| {
+            let mut status = complete.clone();
+            status.vanished = count;
+            status.vanished_examples = (0..examples)
+                .map(|i| crate::query::VanishedExample {
+                    root: 0,
+                    path: PathBuf::from(format!("{prefix}{i}")),
+                })
+                .collect();
+            status
+        };
+        let merged = TreeStatus::merge(vec![with_vanished(5, "v", 2), with_vanished(4, "w", 2)]);
+        assert!(merged.complete, "vanished entries are not failures");
+        assert_eq!(merged.vanished, 9);
+        assert_eq!(merged.vanished_examples.len(), crate::MAX_VANISHED_EXAMPLES);
+        assert_eq!(
+            merged.vanished_examples,
+            [
+                crate::query::VanishedExample { root: 0, path: PathBuf::from("v0") },
+                crate::query::VanishedExample { root: 0, path: PathBuf::from("v1") },
+                crate::query::VanishedExample { root: 1, path: PathBuf::from("w0") },
+            ]
+        );
     }
 
     #[test]

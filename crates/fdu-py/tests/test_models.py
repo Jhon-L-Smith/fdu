@@ -359,6 +359,24 @@ def test_wire_paths_prefer_lossless_raw_identity() -> None:
     )
     assert status.errors[0].path is not None
     assert os.fsencode(status.errors[0].path) == b"n\x80"
+    assert status.vanished == 0 and status.vanished_examples == ()
+
+    vanished = status_from_dict(
+        {
+            "complete": True,
+            "coverage": {"kind": "complete"},
+            "errors": [],
+            "errors_omitted": 0,
+            "vanished": 2,
+            "vanished_examples": [{"path": "tmp/a"}, {"root": 1, "path": "tmp/b"}],
+        }
+    )
+    assert vanished.vanished == 2
+    assert isinstance(vanished.vanished_examples[0], fdu.VanishedEntry)
+    assert vanished.vanished_examples[0].path == Path("tmp/a")
+    assert vanished.vanished_examples[0].root is None
+    assert vanished.vanished_examples[1].root == 1
+    assert vanished.vanished_examples[1].path == Path("tmp/b")
 
     cache = cache_status_from_dict(
         {
@@ -620,7 +638,7 @@ def _tree_section(tree: object) -> dict[str, object]:
 
 def _envelope(sections: list[dict[str, object]]) -> dict[str, object]:
     return {
-        "schema": "fdu.report/14",
+        "schema": "fdu.report/15",
         "generator": "fdu 0.1.0",
         "root": "/root",
         "request": {

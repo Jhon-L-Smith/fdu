@@ -696,6 +696,19 @@ fn set_tree_status(
     }
     target.set_item("errors", errors)?;
     target.set_item("errors_omitted", status.errors_omitted)?;
+    if status.vanished > 0 {
+        target.set_item("vanished", status.vanished)?;
+        let examples = PyList::empty(py);
+        for example in &status.vanished_examples {
+            let item = PyDict::new(py);
+            if example.root != 0 {
+                item.set_item("root", example.root)?;
+            }
+            item.set_item("path", example.path.as_os_str())?;
+            examples.append(item)?;
+        }
+        target.set_item("vanished_examples", examples)?;
+    }
     Ok(())
 }
 

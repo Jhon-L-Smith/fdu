@@ -128,7 +128,10 @@ const TEXT_TYPE_LABEL_WIDTH: usize = 12;
 /// beside it under words, and a directory's `type_mix`, each present only when
 /// requested; every tree node its file `classification`; and the request its
 /// `type_mix` when set.
-pub const REPORT_SCHEMA: &str = "fdu.report/14";
+/// `fdu.report/15` adds `vanished` and `vanished_examples` to `status` when a scan met
+/// entries that disappeared after being listed: entries the tree lost while the scan ran,
+/// which no longer make the report incomplete or appear in `status.errors`.
+pub const REPORT_SCHEMA: &str = "fdu.report/15";
 /// Machine-output schema identity for cache status.
 ///
 /// Its own identity because cache status is its own document: a fact about the cache
@@ -826,14 +829,20 @@ fn emit_request(sink: &mut impl Sink, report: &Report) {
 }
 
 fn emit_status(sink: &mut impl Sink, report: &Report) {
-    emit_tree_status(sink, &report.status, |sink, root| {
+    emit_tree_status(sink, &report.status, true, |sink, root| {
         emit_root_field(sink, root, report.roots.is_some());
     });
 }
 
+/// Write a tree status object.
+///
+/// `include_vanished` is true for [`REPORT_SCHEMA`], which carries the vanished counts a
+/// report's status owns. Graph exports keep their own published contract and pass false:
+/// their status persists what an image records, not what one report observed of its walk.
 pub(crate) fn emit_tree_status<S: Sink>(
     sink: &mut S,
     status: &crate::query::TreeStatus,
+    include_vanished: bool,
     mut emit_root: impl FnMut(&mut S, usize),
 ) {
     sink.event(Event::BeginMap(Shape::Block));
@@ -873,6 +882,29 @@ pub(crate) fn emit_tree_status<S: Sink>(
         sink.event(Event::EndSeq);
     });
     emit_u64_field(sink, "errors_omitted", status.errors_omitted);
+    emit_field(
+        sink,
+        Field::when_set("vanished"),
+        include_vanished && status.vanished > 0,
+        |sink| {
+            emit_scalar(sink, Scalar::U64(status.vanished));
+        },
+    );
+    emit_field(
+        sink,
+        Field::when_set("vanished_examples"),
+        include_vanished && !status.vanished_examples.is_empty(),
+        |sink| {
+            sink.event(Event::BeginSeq(Shape::Block));
+            for example in &status.vanished_examples {
+                sink.event(Event::BeginMap(Shape::Block));
+                emit_root(sink, example.root);
+                emit_path_fields(sink, &example.path);
+                sink.event(Event::EndMap);
+            }
+            sink.event(Event::EndSeq);
+        },
+    );
     sink.event(Event::EndMap);
 }
 
@@ -5342,7 +5374,7 @@ mod tests {
     #[test]
     fn machine_output_carries_the_schema_and_provenance() {
         let json = render(&fixture(&[ViewSpec::Summary]), Format::Json, false);
-        assert!(json.contains("\"schema\": \"fdu.report/14\""));
+        assert!(json.contains("\"schema\": \"fdu.report/15\""));
         assert!(json.contains("\"request\": {"));
         assert!(json.contains("\"status\": {"));
         assert!(json.contains("\"provenance\": {"));
@@ -5357,7 +5389,7 @@ mod tests {
     fn the_schema_constant_is_the_versioning_promise() {
         // Fails loudly when the schema string moves, so a field rename cannot ship
         // without a deliberate version bump and a golden update.
-        assert_eq!(REPORT_SCHEMA, "fdu.report/14");
+        assert_eq!(REPORT_SCHEMA, "fdu.report/15");
     }
 
     /// Every format says whether ignore rules were read and which files were refused, and
@@ -5717,11 +5749,11 @@ mod tests {
     #[test]
     fn every_report_uses_one_schema_and_states_nullable_analysis() {
         let metadata = render(&fixture(&[ViewSpec::Tree]), Format::Json, false);
-        assert!(metadata.contains("\"schema\": \"fdu.report/14\""));
+        assert!(metadata.contains("\"schema\": \"fdu.report/15\""));
         assert!(metadata.contains("\"analysis\": null"));
 
         let metrics = render(&fixture(&[ViewSpec::Types]), Format::Json, false);
-        assert!(metrics.contains("\"schema\": \"fdu.report/14\""));
+        assert!(metrics.contains("\"schema\": \"fdu.report/15\""));
         assert!(metrics.contains("\"analysis\": null"));
         assert!(metrics.contains("\"share\": {\"numerator\":"));
     }
