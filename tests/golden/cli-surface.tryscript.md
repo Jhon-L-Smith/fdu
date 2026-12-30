@@ -65,6 +65,8 @@ SELECTION
                              3339 stamp
       --before <WHEN>        Report only entries whose time is before this
       --time <CLOCK>         Which clock every time reads: changed (default) or modified
+      --now <RFC3339>        Measure ages and relative windows from a fixed RFC 3339 instant instead
+                             of now
       --kind <LIST>          Entry kinds to report: file, dir, symlink, other
   -d, --depth <N>            Directory levels to show; does not limit scanning. Accepts `all` [tree
                              default: 5]
@@ -848,6 +850,10 @@ re-read a listing after a rule edit if the bit matters.
   Calendar units and fractional ages are rejected with the spelling to use instead; a
   bare local date-time is rejected because resolving it needs a time-zone database.
 - `--since` is inclusive and `--before` exclusive.
+- `--now` (age reference, not a window bound) takes only an absolute instant: an RFC
+  3339 timestamp with an offset (`2027-01-01T00:00:00Z`) or `@` epoch seconds.
+  It refuses `now` and relative ages such as `2h`, and cannot be combined with
+  `--watch`.
 
 ## Select Files by a Scan’s Start Time
 
@@ -864,6 +870,41 @@ before the change, so only the start bound is conservative.
 By change time this catches copied and restored files that kept older modification times
 too; it cannot detect deletions.
 Use a retained index and reconciliation when maintaining an inventory.
+
+## Testing Consumers
+
+A test fixture’s change time (`ctime`) cannot be backdated from user space: `os.utime`
+and `touch -t` set only `mtime`, and any write, rename, or `chmod` moves `ctime` to the
+real present. By default `--time` is `changed` (`max(mtime, ctime)`), so freshly built
+fixtures look moments old to `--since` and to `age_ns` no matter how old their `mtime`
+is.
+
+Fix this with `--now RFC3339` (or `--now @epoch-seconds`), which pins the report’s age
+reference instead of sampling the wall clock:
+
+- `--now` sets `age_reference_ns` and `age_reference_at`, every row’s `age_ns`, `ages`
+  band edges (`since_ns`/`before_ns` and `since_at`/`before_at`), and the resolution
+  point of relative `--since`/`--before` ages.
+  `--time` still selects `changed` or `modified`. `scan_started_at` and `generated_at`
+  stay the real run times.
+
+- For a consumer that reads `--time=modified`: stamp fixture `mtime`s with
+  `os.utime`/`touch -t`, then query with `--now` and `--time=modified` and assert on
+  exact `age_ns` values:
+
+  ```bash
+  fdu PATH --now 2027-01-01T00:00:00Z --time modified --kind file --view files --format json
+  ```
+
+- For a consumer that reads the default change-time clock: do not fake `ctime`. Give the
+  code under test a `now` parameter (production passes the real clock, tests pass a
+  simulated instant) and pass that **same** instant to `fdu --now` with default
+  `--time=changed`. Record `T` (a fixture’s real `changed_ns`, or a baseline run’s
+  `age_reference_ns`) and simulate a scenario at `T` or `T + 10 days`. Each row’s
+  `age_ns` is then exactly `age_reference_ns - changed_ns`, matching the consumer’s own
+  `now - changed_ns` arithmetic on `changed_ns`.
+
+- Never pair `--now` with `--watch`: a watch measures each repaint from its own instant.
 
 ## Extract Code-Structure Graphs
 
@@ -1239,6 +1280,15 @@ WHAT WAS WRITTEN RECENTLY
   event names it.
   Machine list rows carry both clocks, mtime_ns and changed_ns.
 
+  --now RFC3339 pins the reference instant that ages and relative windows are measured
+  from, as in --now 2026-12-01T00:00:00Z (or `@` epoch seconds). It sets
+  age_reference_ns and age_reference_at, row ages, and ages band edges, and resolves
+  relative --since/--before ages against it; --time still chooses which file clock
+  those ages read. Scan and generation timestamps stay the real run times. Use it to
+  give a cleanup or retention test a fixed clock: fixtures' change times cannot be
+  backdated by touch or os.utime, so pair --now with --time modified on a stamped
+  fixture, or pass the instant the code under test uses as its own now.
+
   fdu PATH --view ages
   fdu PATH --view tree,ages --kind file --since 7d
 
@@ -1272,7 +1322,7 @@ SIX AXES, AND EVERY OPTION BELONGS TO EXACTLY ONE
   Content    --analyze none|lines|code|words|all|metrics
              which file bodies are read beyond what the views imply
   Selection  --include, --exclude, --min-size, --kind   which entries are considered
-             --since, --before, --time, --sort, --reverse
+             --since, --before, --now, --time, --sort, --reverse
              --depth, --limit, --breadth, --min-share, --full
              --size, --type-mix
   View       list,summary,volumes,ages,tree,families,types,extensions,languages,code,
@@ -1472,6 +1522,18 @@ same on every platform.
 ```console
 $ fdu --watch --scan-depth 2 .
 ! fdu: watching requires full scope and cannot be combined with --scan-depth or --one-filesystem: a watcher cannot filter backend events against a narrowed boundary. Selection such as --depth, --include, and --since does work while watching, because it filters the retained index rather than narrowing the scan
+? 2
+```
+
+## Watching Rejects a Fixed Age Reference
+
+A watch measures each repaint from its own instant, so it refuses a pinned `--now`
+before reading anything rather than letting the first frame and later repaints use
+different clocks.
+
+```console
+$ fdu --watch --now 2026-12-01T00:00:00Z .
+! fdu: --now cannot be combined with --watch: a watch measures each repaint from its own instant, while --now pins one fixed reference
 ? 2
 ```
 

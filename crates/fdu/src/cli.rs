@@ -26,7 +26,7 @@ use fdu_core::query::IgnoredEntries;
 use fdu_core::query::parse_when;
 use fdu_core::query::{
     AxisNames, Delivery, Report, ReportSource, Request, RequestError, RequestSpec, RootsRequest,
-    SizeMetric, WatchDelivery, parse_cache_policy,
+    SizeMetric, WatchDelivery, parse_cache_policy, parse_instant,
 };
 use fdu_core::report_format;
 use fdu_core::report_format::human_count;
@@ -334,6 +334,15 @@ WHAT WAS WRITTEN RECENTLY
   event names it.
   Machine list rows carry both clocks, mtime_ns and changed_ns.
 
+  --now RFC3339 pins the reference instant that ages and relative windows are measured
+  from, as in --now 2026-12-01T00:00:00Z (or `@` epoch seconds). It sets
+  age_reference_ns and age_reference_at, row ages, and ages band edges, and resolves
+  relative --since/--before ages against it; --time still chooses which file clock
+  those ages read. Scan and generation timestamps stay the real run times. Use it to
+  give a cleanup or retention test a fixed clock: fixtures' change times cannot be
+  backdated by touch or os.utime, so pair --now with --time modified on a stamped
+  fixture, or pass the instant the code under test uses as its own now.
+
   fdu PATH --view ages
   fdu PATH --view tree,ages --kind file --since 7d
 
@@ -367,7 +376,7 @@ SIX AXES, AND EVERY OPTION BELONGS TO EXACTLY ONE
   Content    --analyze none|lines|code|words|all|metrics
              which file bodies are read beyond what the views imply
   Selection  --include, --exclude, --min-size, --kind   which entries are considered
-             --since, --before, --time, --sort, --reverse
+             --since, --before, --now, --time, --sort, --reverse
              --depth, --limit, --breadth, --min-share, --full
              --size, --type-mix
   View       list,summary,volumes,ages,tree,families,types,extensions,languages,code,
@@ -742,6 +751,15 @@ pub struct Cli {
     #[arg(long, value_name = "CLOCK", help_heading = "SELECTION")]
     pub time: Option<String>,
 
+    /// Measure ages and relative windows from a fixed RFC 3339 instant instead of now.
+    ///
+    /// Also accepts `@` epoch seconds. Sets `age_reference_ns` and `age_reference_at`,
+    /// row `age_ns`, `ages` bands, and relative `--since`/`--before` windows; scan and
+    /// generation timestamps still record when the run happened. Not allowed with
+    /// `--watch`, which measures each repaint from its own instant.
+    #[arg(long, value_name = "RFC3339", help_heading = "SELECTION")]
+    pub now: Option<String>,
+
     /// Entry kinds to report: file, dir, symlink, other.
     #[arg(long, value_name = "LIST", help_heading = "SELECTION")]
     pub kind: Option<String>,
@@ -1044,7 +1062,7 @@ impl Cli {
         // It used to parse each axis itself, which is how a default could differ between
         // the doors into the same engine. Several roots share this one request; it names
         // the first, and the engine roots a copy at each.
-        let request = self.request(path, SystemTime::now())?;
+        let request = self.request(path)?;
         let has_tree = request.query.views.iter().any(|view| {
             matches!(view, fdu_core::query::ViewSpec::List | fdu_core::query::ViewSpec::Tree)
         });
@@ -1816,7 +1834,8 @@ impl Cli {
     /// Every axis reaches the model as the caller wrote it, so the grammars, the defaults,
     /// and the rules that relate one axis to another are stated once for every surface, and
     /// the refusal that comes back is rendered here in flag names.
-    fn request(&self, root: &Path, now: SystemTime) -> anyhow::Result<Request> {
+    fn request(&self, root: &Path) -> anyhow::Result<Request> {
+        let now = self.reference_now()?;
         let typed = self.typed_values();
         let request = Request::build(&self.spec(root, &typed)?, now, &AxisNames::FLAGS)
             .map_err(|error| usage(&refused(&error)))?;
@@ -1824,6 +1843,30 @@ impl Cli {
         // scan that reads no rule, are both refused before anything is scanned.
         request.validate().map_err(|error| usage(&refused(&error)))?;
         Ok(request)
+    }
+
+    /// The instant ages and relative windows are measured from: `--now` when given,
+    /// otherwise the wall clock sampled once for this request.
+    fn reference_now(&self) -> anyhow::Result<SystemTime> {
+        #[cfg(feature = "watch")]
+        if self.watch && self.now.is_some() {
+            return Err(usage(&anyhow::anyhow!(
+                "--now cannot be combined with --watch: a watch measures each repaint from its own instant, while --now pins one fixed reference"
+            )));
+        }
+        let Some(value) = self.now.as_deref() else {
+            return Ok(SystemTime::now());
+        };
+        parse_instant(value).map_err(|error| match error {
+            fdu_core::Error::InvalidValue { value, hint, .. } => {
+                usage(&refused(&RequestError::InvalidValue {
+                    axis: "--now",
+                    value,
+                    expected: hint,
+                }))
+            }
+            other => usage(&anyhow::anyhow!(other.to_string())),
+        })
     }
 
     /// The flags clap already typed, rendered back into the words the model reads.
@@ -1930,7 +1973,7 @@ impl Cli {
     /// [`Cli::request`] for a test, over a root no test reads.
     #[cfg(test)]
     fn resolved_request(&self) -> anyhow::Result<Request> {
-        self.request(self.paths.first().map_or(Path::new("."), PathBuf::as_path), SystemTime::now())
+        self.request(self.paths.first().map_or(Path::new("."), PathBuf::as_path))
     }
 }
 
@@ -2959,6 +3002,7 @@ mod tests {
             since: None,
             before: None,
             time: None,
+            now: None,
             kind: None,
             ignored: None,
             // None, as clap now leaves it: the default belongs to the view.
@@ -3003,6 +3047,67 @@ mod tests {
 
     fn query_error(cli: &Cli) -> String {
         cli.resolved_query().expect_err("expected a rejection").to_string()
+    }
+
+    #[test]
+    fn now_flag_pins_the_age_reference_and_relative_windows() {
+        let expected = parse_instant("2026-12-01T00:00:00Z").expect("instant parses");
+        let command = Cli {
+            now: Some("2026-12-01T00:00:00Z".to_string()),
+            since: Some("24h".to_string()),
+            time: Some("modified".to_string()),
+            ..cli()
+        };
+        let request = command.request(Path::new(".")).expect("request builds");
+        assert_eq!(request.now, expected);
+        let window = request.query.selection.window.since.expect("relative --since resolved");
+        assert_eq!(
+            window,
+            fdu_core::query::system_time_to_nanos(expected - Duration::from_hours(24))
+                .expect("representable")
+        );
+    }
+
+    #[test]
+    fn now_flag_refuses_wall_clock_values_before_scanning() {
+        for value in ["2h", "now", "2026-12-01T00:00:00", "2026-12-01"] {
+            let args = ["fdu", "--now", value, "definitely-not-a-directory"].map(OsString::from);
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let status = run_with_io(
+                &args,
+                &mut out,
+                &mut err,
+                false,
+                &TerminalFacts::default(),
+                ProgressIo::inert(),
+            );
+            assert_eq!(status, 2, "--now {value:?} is a usage error");
+            assert_eq!(String::from_utf8_lossy(&out), "", "no stdout on refusal");
+            let message = String::from_utf8_lossy(&err);
+            assert!(message.starts_with(&format!("fdu: invalid --now {value:?}:")), "{message}");
+        }
+    }
+
+    #[cfg(feature = "watch")]
+    #[test]
+    fn now_flag_is_refused_with_watch() {
+        let args = ["fdu", "--watch", "--now", "2026-12-01T00:00:00Z", "."].map(OsString::from);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let status = run_with_io(
+            &args,
+            &mut out,
+            &mut err,
+            false,
+            &TerminalFacts::default(),
+            ProgressIo::inert(),
+        );
+        assert_eq!(status, 2);
+        assert_eq!(String::from_utf8_lossy(&out), "");
+        assert!(
+            String::from_utf8_lossy(&err).contains("--now cannot be combined with --watch"),
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
     }
 
     #[test]
@@ -3943,7 +4048,7 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         std::fs::write(root.path().join("one.txt"), b"one\n").expect("write");
         let command = Cli { paths: vec![root.path().to_path_buf()], quiet: true, ..cli() };
-        let request = command.request(root.path(), SystemTime::now()).expect("request");
+        let request = command.request(root.path()).expect("request");
         let (report, pending_save, _) =
             fdu_core::prepare_report(&request, &Delivery::new(CachePolicy::Off, None))
                 .expect("report");
@@ -5020,7 +5125,7 @@ mod tests {
             "always",
             root.path().to_str().expect("Unicode"),
         ]);
-        let request = command.request(root.path(), SystemTime::now()).expect("request");
+        let request = command.request(root.path()).expect("request");
         let delivery = Delivery {
             cache: CachePolicy::Off,
             stale_ok: false,

@@ -67,6 +67,36 @@ pub fn parse_when(input: &str, now: SystemTime) -> Result<SystemTime> {
         .ok_or_else(|| when_error(input, "age reaches before the representable time range"))
 }
 
+/// Parse a fixed instant supplied as a clock reference, such as the CLI's `--now`.
+///
+/// Accepts an RFC 3339 timestamp carrying an offset
+/// (`2026-12-01T00:00:00Z`, `2026-12-01T12:30:00-08:00`) or `@` seconds since the Unix
+/// epoch (`@1786413716`, `@1786413716.482919114`), and nothing relative.
+///
+/// Unlike [`parse_when`], it refuses `now` and ages such as `2h`: a fixed age reference
+/// that resolved against the wall clock would move with every run, which is the very
+/// thing supplying it is meant to pin down.
+pub fn parse_instant(input: &str) -> Result<SystemTime> {
+    let value = input.trim();
+    if value.is_empty() {
+        return Err(when_error(
+            input,
+            "expected an RFC 3339 timestamp with an offset, as in `2026-12-01T00:00:00Z` or `2026-12-01T12:30:00-08:00`, or `@` epoch seconds like `@1786413716`",
+        ));
+    }
+    if let Some(epoch) = value.strip_prefix('@') {
+        return parse_epoch(input, epoch);
+    }
+    let bytes = value.as_bytes();
+    if !(bytes.len() >= 10 && bytes[4] == b'-' && bytes[7] == b'-') {
+        return Err(when_error(
+            input,
+            "expected a fixed instant: an RFC 3339 timestamp with an offset, as in `2026-12-01T00:00:00Z`, or `@` epoch seconds; `now` and relative ages such as `2h` depend on the wall clock and are not accepted",
+        ));
+    }
+    parse_timestamp(input, value)
+}
+
 /// Parse a `SIZE` value into a byte count.
 ///
 /// Accepts a bare byte count (`512`), decimal suffixes (`10k`, `10KB`, `1.5M`, `2G`), and
@@ -962,6 +992,52 @@ mod tests {
         assert_eq!(format_rfc3339(at(0)), "1970-01-01T00:00:00.000000000Z");
         assert_eq!(format_rfc3339(at(-86_400)), "1969-12-31T00:00:00.000000000Z");
         assert_eq!(format_rfc3339(at(951_782_400)), "2000-02-29T00:00:00.000000000Z");
+    }
+
+    fn instant_rejection(value: &str) -> String {
+        match parse_instant(value) {
+            Err(Error::InvalidValue { kind: "time", hint, .. }) => hint,
+            other => panic!("expected {value:?} to be rejected as a fixed instant, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fixed_instants_parse_without_the_wall_clock() {
+        let expected = parse_instant("@1764547200").expect("epoch parses");
+        assert_eq!(
+            expected.duration_since(UNIX_EPOCH).expect("after epoch").as_secs(),
+            1_764_547_200 // 2025-12-01T00:00:00Z
+        );
+        assert_eq!(parse_instant("2025-12-01T00:00:00Z").expect("UTC parses"), expected);
+        assert_eq!(parse_instant("2025-12-01T08:00:00+08:00").expect("offset parses"), expected);
+        assert_eq!(parse_instant(" @1764547200 ").expect("epoch parses"), expected);
+        assert_eq!(
+            parse_instant("@1764547200.5").expect("epoch fraction parses"),
+            expected + Duration::from_millis(500)
+        );
+        assert_eq!(
+            parse_instant("1970-01-01T00:00:00Z").expect("epoch timestamp parses"),
+            UNIX_EPOCH
+        );
+    }
+
+    #[test]
+    fn fixed_instants_refuse_wall_clock_dependent_forms() {
+        for relative in ["now", "NOW", "2h", "1h30m", "30m", "yesterday", "1764547200"] {
+            assert!(
+                instant_rejection(relative).contains("wall clock"),
+                "{relative:?} should say why a relative value is refused"
+            );
+        }
+        for local in ["2025-12-01", "2025-12-01T00:00:00", "2025-12-01 00:00:00"] {
+            assert!(
+                instant_rejection(local).contains("offset"),
+                "{local:?} should ask for an offset"
+            );
+        }
+        assert!(instant_rejection("").contains("RFC 3339"));
+        assert!(instant_rejection("@abc").contains('@'));
+        assert!(instant_rejection("2025-02-29T00:00:00Z").contains("day"));
     }
 
     #[test]

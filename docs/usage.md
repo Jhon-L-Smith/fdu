@@ -295,8 +295,11 @@ fdu . --kind=file --view=largest
 
 Quote glob patterns so the shell does not expand them before fdu sees them.
 `--since` is inclusive and `--before` exclusive.
-Releases before 0.6.0 spelled them `--modified-since` and `--modified-before`, and the
-time sort `--sort mtime`; each is refused with its replacement named.
+Pass `--now` with an RFC 3339 timestamp carrying an offset (or `@` epoch seconds) to pin
+the instant ages and relative bounds are measured from, instead of the wall clock
+([Testing Consumers](#testing-consumers)). Releases before 0.6.0 spelled them
+`--modified-since` and `--modified-before`, and the time sort `--sort mtime`; each is
+refused with its replacement named.
 Size and time bounds test a directory’s eligible subtree, not its inode, and a directory
 they match covers its contents in aggregate views.
 Without `--kind`, `fdu . --since 7d` therefore lists every directory with activity this
@@ -376,7 +379,8 @@ folder’s row and from the total.
 A relative bound such as `24h` resolves once, at the report’s instant, which is taken
 before the walk begins, so the same command run later asks about a different window.
 To ask about one window again, or to compare two runs, give both bounds as RFC 3339
-instants:
+instants, or pass `--now` to supply the report’s reference instant for both ages and
+relative bounds (see [Testing Consumers](#testing-consumers)):
 
 ```shell
 fdu ~ --kind=file --since=2026-11-11T08:00:00Z --before=2026-11-12T08:00:00Z
@@ -1004,6 +1008,81 @@ current size. The duration uses the same age grammar as `--since`: `2s`, `200ms`
 Content analysis is one-shot and cannot be combined with watch mode.
 
 Run `fdu --docs` for the offline guide and `fdu --help` for every flag.
+
+## Testing Consumers
+
+Tools that clean up, archive, or retain files by age are easy to get wrong when their
+tests run against freshly created fixture directories, because by default fdu’s times
+read **change time**: the newer of modification time (`mtime`) and status change time
+(`ctime`). A user-space process **cannot backdate `ctime`**. `os.utime` and `touch -t`
+set only `mtime`, and every write, rename, `chmod`, or `chown` pushes `ctime` forward to
+the moment it happens.
+So a fixture written a second ago has a `changed_ns` of “just now” no matter how old its
+`mtime` looks, and a window such as `--since=24h` or a test that asserts “idle for less
+than 24 hours” sees every fixture as fresh.
+
+Pass `--now` on a one-shot report to supply a fixed age reference instead of the wall
+clock. It accepts an RFC 3339 timestamp carrying an offset (`2026-12-01T00:00:00Z` or
+`2026-12-01T12:30:00-08:00`) or `@` epoch seconds (`@1796428800`), and refuses relative
+values such as `now` or `2h` so the reference never depends on when the test ran.
+The same instant becomes `age_reference_ns` and `age_reference_at` in the envelope,
+every row’s `age_ns`, every `ages` band’s `since_ns`/`before_ns` and
+`since_at`/`before_at` edges, and the resolution point of relative `--since`/`--before`
+ages such as `24h`. `--time` still chooses which file clock (`changed` or `modified`)
+those ages and windows read, and `provenance.scan_started_at`,
+`provenance.generated_at`, and tier observation timestamps still record the real run
+time.
+
+Pick the approach that matches what the consumer under test reads:
+
+- **The consumer filters by modification time (`--time=modified`).** Stamp fixture
+  `mtime`s with `os.utime` or `touch -t`, then pass `--now` as the fixed “now” together
+  with `--time=modified` (or compare `age_ns` against `age_reference_ns`). Both `mtime`
+  and the reference instant are then fully deterministic:
+
+  ```python
+  import json, os, subprocess
+
+  DAY = 86_400
+  os.makedirs("fixtures", exist_ok=True)
+  NOW = 1_798_761_600  # 2027-01-01T00:00:00Z (choose any fixed instant)
+
+  # Fixture tree: one file idle for 10 days by mtime, one touched 2 hours ago.
+  for name, age_s in [("stale.log", 10 * DAY), ("active.log", 2 * 3600)]:
+      path = os.path.join("fixtures", name)
+      with open(path, "wb") as f:
+          f.write(b"x")
+      t = NOW - age_s  # sets mtime (and pushes ctime to real wall-clock now)
+      os.utime(path, (t, t))
+
+  out = subprocess.run(
+      ["fdu", "--now", "2027-01-01T00:00:00Z", "--time=modified",
+       "--view=files", "--format=json", "fixtures"],
+      capture_output=True, text=True, check=True,
+  )
+  report = json.loads(out.stdout)
+  assert report["age_reference_ns"] == NOW * 10**9
+  ages = {os.path.basename(r["path"]): r["age_ns"] for r in report["reports"][0]["files"]}
+  # Both ages are exact despite ctime being real wall-clock now.
+  assert ages == {"stale.log": 10 * DAY * 10**9, "active.log": 2 * 3600 * 10**9}
+  ```
+
+- **The consumer uses fdu’s default change-time clock (`--time=changed`).** Do not try
+  to forge `ctime` with `utime`; you cannot.
+  Instead, pass a simulated “now” to **both** the consumer and fdu: record a fixed
+  instant `T` at fixture creation (for example the envelope’s real `age_reference_ns`
+  from one unflagged run), choose the simulated now your test scenario needs — `T` to
+  test that nothing is idle yet, or `T + 10 * DAY` to test what is due ten days later —
+  pass it to the code under test’s own `now` parameter (production supplies the real
+  clock), and pass it to `fdu --now` (for example `--now @<T_plus_offset_seconds>`,
+  leaving `--time` at its default `changed`). Under `--time=changed`, each row’s
+  `age_ns` is exactly `age_reference_ns - changed_ns`, the same subtraction your
+  consumer performs against `changed_ns`. This exercises the identical clock as
+  production while letting the test move “now” wherever it needs.
+
+`--now` is for one-shot runs.
+It is refused together with `--watch`, which measures each repaint’s ages from that
+repaint’s own instant so ages keep advancing while watching.
 
 ## Agent Skill
 

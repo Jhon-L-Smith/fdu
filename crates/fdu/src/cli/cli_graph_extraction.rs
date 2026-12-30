@@ -137,7 +137,7 @@ impl Cli {
         spec.analyze = Some("none");
         spec.read.views = Some("files");
         spec.read.limit = Some("all");
-        let request = Request::build(&spec, SystemTime::now(), &AxisNames::FLAGS)
+        let request = Request::build(&spec, self.reference_now()?, &AxisNames::FLAGS)
             .map_err(|error| usage(&refused(&error)))?;
         request.validate().map_err(|error| usage(&refused(&error)))?;
         let mut delivery =

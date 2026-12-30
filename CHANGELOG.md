@@ -7,6 +7,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`--now RFC3339` for a fixed age reference.** One-shot reports can measure ages and
+  resolve relative `--since`/`--before` windows against a supplied instant (an RFC 3339
+  timestamp with an offset, or `@` epoch seconds) instead of the wall clock, setting
+  `age_reference_ns` and `age_reference_at` to that instant.
+  Together with new “Testing Consumers” guidance in the usage guide and skill, this lets
+  tests exercise cleanup and retention rules against fixtures even though change times
+  cannot be backdated.
+
 ## [0.8.1] - 2026-12-24
 
 fdu 0.8.1 is a patch release delivering broad performance and memory improvements across

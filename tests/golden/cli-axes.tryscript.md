@@ -780,6 +780,31 @@ fdu: invalid time "2026-08-10": local date and time are not supported yet becaus
 ? 2
 ```
 
+### `--now` Refuses Relative Values That Follow the Wall Clock
+
+A fixed age reference that resolved `2h` or `now` against the wall clock would move with
+every run, which is the very thing supplying one is meant to prevent.
+
+```console
+$ fdu --cache off --now 2h project
+fdu: invalid --now "2h": expected a fixed instant: an RFC 3339 timestamp with an offset, as in `2026-12-01T00:00:00Z`, or `@` epoch seconds; `now` and relative ages such as `2h` depend on the wall clock and are not accepted
+? 2
+```
+
+```console
+$ fdu --cache off --now now project
+fdu: invalid --now "now": expected a fixed instant: an RFC 3339 timestamp with an offset, as in `2026-12-01T00:00:00Z`, or `@` epoch seconds; `now` and relative ages such as `2h` depend on the wall clock and are not accepted
+? 2
+```
+
+### `--now` Asks for an Offset Like Other Timestamps
+
+```console
+$ fdu --cache off --now 2026-08-10T12:30:00 project
+fdu: invalid --now "2026-08-10T12:30:00": local date and time are not supported yet because resolving one needs a time-zone database; write an RFC 3339 timestamp with an offset, as in `2026-08-10T12:30:00Z` or `2026-08-10T12:30:00-08:00`, or use `@` epoch seconds
+? 2
+```
+
 ### An Unknown Size Unit Lists the Accepted Ones
 
 ```console
@@ -1196,6 +1221,65 @@ $ fdu --cache off --size apparent --scan-depth 2 --kind dir --include .venv --be
 $ fdu --cache off --size apparent --scan-depth 2 --kind dir --include .venv --sort name --format jsonl builds
 {"schema": "fdu.report/14", "generator": "fdu 0.8.1", "root": "[SCAN_PATH]", "age_reference_ns": [AGE_NS], "age_reference_at": "[RFC3339]", "request": {"scope": {"max_depth": 2, "follow_symlinks": false, "one_filesystem": false, "exclude_special": false, "read_controls": true, "population": "include"}, "analyze": [], "size": "apparent", "time": "changed", "sort_metric": null, "views": ["list"], "omitted_views": []}, "status": {"complete": true, "coverage": {"kind": "complete"}, "errors": [], "errors_omitted": 0}, "selected": {"files": 0, "dirs": 3, "bytes": 0, "allocated": [ALLOCATED]}, "scanned": {"files": 0, "dirs": 10, "bytes": 0, "allocated": [ALLOCATED]}, "provenance": {"source": "cold_scan", "freshness": "fresh", "scan_started_at": "[RFC3339]", "generated_at": "[RFC3339]", "tiers": {"entries": {"source": "scanned", "freshness": "fresh", "observed_at_ns": [MTIME_NS]}, "content": null}}, "ignore_rules": {"limits": {"budget": 4194304, "line_limit": 16384}, "applied": 0, "rules": 0, "refused": 0, "refusals": []}, "analysis": null}
 {"view": "list", "bound": null, "files": [{"path": "a[JSON_SEP].venv", "kind": "dir", "bytes": 0, "allocated": 0, "time_ns": [MTIME_NS], "files": 0, "dirs": 0, "complete": false, "age_ns": null, "time_at": null, "mtime_ns": [MTIME_NS], "changed_ns": [MTIME_NS], "ignored": false, "sort_value": null, "classification": null}, {"path": "d[JSON_SEP].venv", "kind": "dir", "bytes": 0, "allocated": 0, "time_ns": [MTIME_NS], "files": 0, "dirs": 0, "complete": false, "age_ns": null, "time_at": null, "mtime_ns": [MTIME_NS], "changed_ns": [MTIME_NS], "ignored": false, "sort_value": null, "classification": null}, {"path": "empty[JSON_SEP].venv", "kind": "dir", "bytes": 0, "allocated": 0, "time_ns": [MTIME_NS], "files": 0, "dirs": 0, "complete": false, "age_ns": null, "time_at": null, "mtime_ns": [MTIME_NS], "changed_ns": [MTIME_NS], "ignored": false, "sort_value": null, "classification": null}]}
+? 0
+```
+
+## Fixed Age Reference with `--now`
+
+A fixture’s change time cannot be backdated: stamping its modification time leaves
+`changed_ns` at the moment the fixture was written.
+`--now` supplies the reference instant that ages and relative windows are measured from,
+so a test’s expectations do not depend on the wall clock it runs on.
+
+The fixture stamps two modification times relative to `2027-01-01T00:00:00Z` (epoch
+nanoseconds `1798761600000000000`): `active.log` two hours before it and `stale.log` ten
+days before it.
+
+```console
+$ node -e "const fs=require('node:fs'); fs.mkdirSync('idle-fixture',{recursive:true}); const now=Date.parse('2027-01-01T00:00:00Z'); for (const [name,ms] of [['active.log',2*3600e3],['stale.log',10*86400e3]]) { const p='idle-fixture/'+name; fs.writeFileSync(p,'x'); fs.utimesSync(p,new Date(now-ms),new Date(now-ms)); }"
+? 0
+```
+
+With `--time modified` and `--now`, the envelope’s `age_reference_ns` and
+`age_reference_at`, both rows’ `time_ns` and `time_at`, and both `age_ns` values are
+exact — two hours is `7200000000000` ns and ten days is `864000000000000` ns — even
+though `changed_ns` could not be backdated and still reads a real clock.
+
+```console
+$ fdu --cache off --size apparent --now 2027-01-01T00:00:00Z --time modified --kind file --view files --format jsonl idle-fixture
+{"schema": "fdu.report/14", "generator": "fdu 0.8.1", "root": "[SCAN_PATH]", "age_reference_ns": 1798761600000000000, "age_reference_at": "2027-01-01T00:00:00.000000000Z", "request": {"scope": {"max_depth": null, "follow_symlinks": false, "one_filesystem": false, "exclude_special": false, "read_controls": true, "population": "include"}, "analyze": [], "size": "apparent", "time": "modified", "sort_metric": null, "views": ["files"], "omitted_views": []}, "status": {"complete": true, "coverage": {"kind": "complete"}, "errors": [], "errors_omitted": 0}, "selected": {"files": 2, "dirs": 0, "bytes": 2, "allocated": [ALLOCATED]}, "scanned": {"files": 2, "dirs": 0, "bytes": 2, "allocated": [ALLOCATED]}, "provenance": {"source": "cold_scan", "freshness": "fresh", "scan_started_at": "[RFC3339]", "generated_at": "[RFC3339]", "tiers": {"entries": {"source": "scanned", "freshness": "fresh", "observed_at_ns": [MTIME_NS]}, "content": null}}, "ignore_rules": {"limits": {"budget": 4194304, "line_limit": 16384}, "applied": 0, "rules": 0, "refused": 0, "refusals": []}, "analysis": null}
+{"view": "files", "bound": null, "files": [{"path": "active.log", "kind": "file", "bytes": 1, "allocated": [ALLOCATED], "time_ns": 1798754400000000000, "files": null, "dirs": null, "complete": null, "age_ns": 7200000000000, "time_at": "2026-12-31T22:00:00.000000000Z", "mtime_ns": 1798754400000000000, "changed_ns": [MTIME_NS], "ignored": false, "sort_value": null, "classification": {"file_type": "unknown:.log", "family": "unknown", "source": "unknown", "confidence": "heuristic", "flags": {"generated": false, "vendored": false, "documentation": false}}}, {"path": "stale.log", "kind": "file", "bytes": 1, "allocated": [ALLOCATED], "time_ns": 1797897600000000000, "files": null, "dirs": null, "complete": null, "age_ns": 864000000000000, "time_at": "2026-12-22T00:00:00.000000000Z", "mtime_ns": 1797897600000000000, "changed_ns": [MTIME_NS], "ignored": false, "sort_value": null, "classification": {"file_type": "unknown:.log", "family": "unknown", "source": "unknown", "confidence": "heuristic", "flags": {"generated": false, "vendored": false, "documentation": false}}}]}
+? 0
+```
+
+Relative windows resolve from the same fixed instant rather than the wall clock.
+`--since 3d` reaches back to `2026-12-29T00:00:00Z` and admits only `active.log`;
+`--before 1d` stops at `2026-12-31T00:00:00Z` and admits only `stale.log`.
+
+```console
+$ fdu --cache off --size apparent --now 2027-01-01T00:00:00Z --time modified --kind file --since 3d --view files --format paths idle-fixture
+active.log
+! note: selected 1 of 2 files, 1 B of 2 B
+? 0
+```
+
+```console
+$ fdu --cache off --size apparent --now 2027-01-01T00:00:00Z --time modified --kind file --before 1d --view files --format paths idle-fixture
+stale.log
+! note: selected 1 of 2 files, 1 B of 2 B
+? 0
+```
+
+`--now` works with the default change-time clock too.
+Here `--now 2020-01-01T00:00:00Z` predates every timestamp in the fixture, so both files
+sit in the `future` band and the band’s `since_ns`/`since_at` edge is the supplied
+reference itself, while `provenance.scan_started_at` and `generated_at` still record the
+real run.
+
+```console
+$ fdu --cache off --size apparent --now 2020-01-01T00:00:00Z --view ages --format jsonl idle-fixture
+{"schema": "fdu.report/14", "generator": "fdu 0.8.1", "root": "[SCAN_PATH]", "age_reference_ns": 1577836800000000000, "age_reference_at": "2020-01-01T00:00:00.000000000Z", "request": {"scope": {"max_depth": null, "follow_symlinks": false, "one_filesystem": false, "exclude_special": false, "read_controls": true, "population": "include"}, "analyze": [], "size": "apparent", "time": "changed", "sort_metric": null, "views": ["ages"], "omitted_views": []}, "status": {"complete": true, "coverage": {"kind": "complete"}, "errors": [], "errors_omitted": 0}, "selected": {"files": 2, "dirs": 0, "bytes": 2, "allocated": [ALLOCATED]}, "scanned": {"files": 2, "dirs": 0, "bytes": 2, "allocated": [ALLOCATED]}, "provenance": {"source": "cold_scan", "freshness": "fresh", "scan_started_at": "[RFC3339]", "generated_at": "[RFC3339]", "tiers": {"entries": {"source": "scanned", "freshness": "fresh", "observed_at_ns": [MTIME_NS]}, "content": null}}, "ignore_rules": {"limits": {"budget": 4194304, "line_limit": 16384}, "applied": 0, "rules": 0, "refused": 0, "refusals": []}, "analysis": null}
+{"view": "ages", "bands": [{"band": "future", "since_age_ns": 0, "before_age_ns": null, "since_ns": 1577836800000000000, "before_ns": null, "since_at": "2020-01-01T00:00:00.000000000Z", "before_at": null, "files": 2, "bytes": 2, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}, "cumulative": {"files": 2, "bytes": 2, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}}}, {"band": "under 1h", "since_age_ns": 3600000000000, "before_age_ns": 0, "since_ns": 1577833200000000000, "before_ns": 1577836800000000000, "since_at": "2019-12-31T23:00:00.000000000Z", "before_at": "2020-01-01T00:00:00.000000000Z", "files": 0, "bytes": 0, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}, "cumulative": {"files": 2, "bytes": 2, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}}}, {"band": "1h to 1d", "since_age_ns": 86400000000000, "before_age_ns": 3600000000000, "since_ns": 1577750400000000000, "before_ns": 1577833200000000000, "since_at": "2019-12-31T00:00:00.000000000Z", "before_at": "2019-12-31T23:00:00.000000000Z", "files": 0, "bytes": 0, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}, "cumulative": {"files": 2, "bytes": 2, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}}}, {"band": "1d to 7d", "since_age_ns": 604800000000000, "before_age_ns": 86400000000000, "since_ns": 1577232000000000000, "before_ns": 1577750400000000000, "since_at": "2019-12-25T00:00:00.000000000Z", "before_at": "2019-12-31T00:00:00.000000000Z", "files": 0, "bytes": 0, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}, "cumulative": {"files": 2, "bytes": 2, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}}}, {"band": "7d to 30d", "since_age_ns": 2592000000000000, "before_age_ns": 604800000000000, "since_ns": 1575244800000000000, "before_ns": 1577232000000000000, "since_at": "2019-12-02T00:00:00.000000000Z", "before_at": "2019-12-25T00:00:00.000000000Z", "files": 0, "bytes": 0, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}, "cumulative": {"files": 2, "bytes": 2, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}}}, {"band": "30d to 90d", "since_age_ns": 7776000000000000, "before_age_ns": 2592000000000000, "since_ns": 1570060800000000000, "before_ns": 1575244800000000000, "since_at": "2019-10-03T00:00:00.000000000Z", "before_at": "2019-12-02T00:00:00.000000000Z", "files": 0, "bytes": 0, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}, "cumulative": {"files": 2, "bytes": 2, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}}}, {"band": "90d to 1y", "since_age_ns": 31557600000000000, "before_age_ns": 7776000000000000, "since_ns": 1546279200000000000, "before_ns": 1570060800000000000, "since_at": "2018-12-31T18:00:00.000000000Z", "before_at": "2019-10-03T00:00:00.000000000Z", "files": 0, "bytes": 0, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}, "cumulative": {"files": 2, "bytes": 2, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}}}, {"band": "1y to 3y", "since_age_ns": 94672800000000000, "before_age_ns": 31557600000000000, "since_ns": 1483164000000000000, "before_ns": 1546279200000000000, "since_at": "2016-12-31T06:00:00.000000000Z", "before_at": "2018-12-31T18:00:00.000000000Z", "files": 0, "bytes": 0, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}, "cumulative": {"files": 2, "bytes": 2, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}}}, {"band": "over 3y", "since_age_ns": null, "before_age_ns": 94672800000000000, "since_ns": null, "before_ns": 1483164000000000000, "since_at": null, "before_at": "2016-12-31T06:00:00.000000000Z", "files": 0, "bytes": 0, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}, "cumulative": {"files": 2, "bytes": 2, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}}}], "total": {"files": 2, "bytes": 2, "allocated": [ALLOCATED], "ignored": {"files": 0, "bytes": 0, "allocated": [ALLOCATED]}}}
 ? 0
 ```
 

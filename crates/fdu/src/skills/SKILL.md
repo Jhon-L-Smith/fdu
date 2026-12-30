@@ -679,6 +679,10 @@ re-read a listing after a rule edit if the bit matters.
   Calendar units and fractional ages are rejected with the spelling to use instead; a
   bare local date-time is rejected because resolving it needs a time-zone database.
 - `--since` is inclusive and `--before` exclusive.
+- `--now` (age reference, not a window bound) takes only an absolute instant: an RFC
+  3339 timestamp with an offset (`2027-01-01T00:00:00Z`) or `@` epoch seconds.
+  It refuses `now` and relative ages such as `2h`, and cannot be combined with
+  `--watch`.
 
 ## Select Files by a Scan’s Start Time
 
@@ -695,6 +699,41 @@ before the change, so only the start bound is conservative.
 By change time this catches copied and restored files that kept older modification times
 too; it cannot detect deletions.
 Use a retained index and reconciliation when maintaining an inventory.
+
+## Testing Consumers
+
+A test fixture’s change time (`ctime`) cannot be backdated from user space: `os.utime`
+and `touch -t` set only `mtime`, and any write, rename, or `chmod` moves `ctime` to the
+real present. By default `--time` is `changed` (`max(mtime, ctime)`), so freshly built
+fixtures look moments old to `--since` and to `age_ns` no matter how old their `mtime`
+is.
+
+Fix this with `--now RFC3339` (or `--now @epoch-seconds`), which pins the report’s age
+reference instead of sampling the wall clock:
+
+- `--now` sets `age_reference_ns` and `age_reference_at`, every row’s `age_ns`, `ages`
+  band edges (`since_ns`/`before_ns` and `since_at`/`before_at`), and the resolution
+  point of relative `--since`/`--before` ages.
+  `--time` still selects `changed` or `modified`. `scan_started_at` and `generated_at`
+  stay the real run times.
+
+- For a consumer that reads `--time=modified`: stamp fixture `mtime`s with
+  `os.utime`/`touch -t`, then query with `--now` and `--time=modified` and assert on
+  exact `age_ns` values:
+
+  ```bash
+  fdu PATH --now 2027-01-01T00:00:00Z --time modified --kind file --view files --format json
+  ```
+
+- For a consumer that reads the default change-time clock: do not fake `ctime`. Give the
+  code under test a `now` parameter (production passes the real clock, tests pass a
+  simulated instant) and pass that **same** instant to `fdu --now` with default
+  `--time=changed`. Record `T` (a fixture’s real `changed_ns`, or a baseline run’s
+  `age_reference_ns`) and simulate a scenario at `T` or `T + 10 days`. Each row’s
+  `age_ns` is then exactly `age_reference_ns - changed_ns`, matching the consumer’s own
+  `now - changed_ns` arithmetic on `changed_ns`.
+
+- Never pair `--now` with `--watch`: a watch measures each repaint from its own instant.
 
 ## Extract Code-Structure Graphs
 

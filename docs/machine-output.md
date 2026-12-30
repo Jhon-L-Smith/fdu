@@ -106,9 +106,13 @@ When representable, `age_ns = age_reference_ns - time_ns`. Re-rendering a Report
 samples another clock.
 A one-shot report samples the instant before its walk, so a file written during the walk
 can show a small negative age.
-A watch measures each repaint from that repaint’s own instant, so ages stay current over
-a long session, while the time windows it selects by stay the absolute bounds its
-request resolved when it was built.
+`--now` on the CLI supplies a fixed reference instant instead (an RFC 3339 timestamp
+with an offset, or `@` epoch seconds): `age_reference_ns`/`age_reference_at`, every
+`age_ns`, the `ages` band edges, and relative `--since`/`--before` windows all resolve
+against it, while `scan_started_at` and `generated_at` still record the real run time.
+A watch measures each repaint from that repaint’s own instant (and refuses `--now`), so
+ages stay current over a long session, while the time windows it selects by stay the
+absolute bounds its request resolved when it was built.
 `provenance.generated_at` describes report generation and `provenance.scan_started_at`
 is a conservative lower bound for a later `--since` selection, not a complete change
 log: deletions are not selected, and under `--time modified` neither are files copied or
